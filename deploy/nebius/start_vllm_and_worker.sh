@@ -17,6 +17,17 @@ INCLUDE_REVIEWS="${INCLUDE_REVIEWS:-1}"
 HF_REPO_ID="${HF_REPO_ID:-onyxtide/science-audit-hub}"
 GIT_REPO="${GIT_REPO:-https://github.com/onyxtide/ScienceAudit.git}"
 
+echo "[nebius-worker] Pre-flight check: verifying PUBLICPAPER_TOKEN before booting vLLM..."
+PP_HTTP_CODE=$(curl -sS -o /tmp/pp_me.json -w "%{http_code}" \
+  -H "Authorization: Bearer ${PUBLICPAPER_TOKEN:-}" \
+  https://publicpaper.org/api/me/preferences || echo "000")
+if [ "${PP_HTTP_CODE}" != "200" ]; then
+  echo "[nebius-worker] FATAL: PUBLICPAPER_TOKEN rejected (HTTP ${PP_HTTP_CODE}): $(cat /tmp/pp_me.json 2>/dev/null || true)"
+  echo "[nebius-worker] Exiting cleanly (code 0) so --restart-policy on-failure does not burn GPU credits in a loop."
+  exit 0
+fi
+echo "[nebius-worker] PUBLICPAPER_TOKEN verified (HTTP 200)!"
+
 echo "[nebius-worker] Installing scienceaudit from ${GIT_REPO}..."
 python3 -m pip install -q --no-cache-dir "git+${GIT_REPO}" || {
   apt-get update -qq && apt-get install -y -qq git >/dev/null

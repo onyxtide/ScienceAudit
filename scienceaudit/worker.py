@@ -425,6 +425,19 @@ class PublicPaperWorker:
         return summary
 
 
+def _resolve_api_key(provider: str, api_base: Optional[str], explicit: str) -> str:
+    if explicit:
+        return explicit.strip()
+    base = (api_base or "").lower()
+    if provider == "gemini" or "generativelanguage.googleapis.com" in base:
+        return os.environ.get("GEMINI_API_KEY", "").strip()
+    if "deepseek" in base:
+        return (os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
+    if "openrouter" in base:
+        return (os.environ.get("OPENROUTER_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
+    return os.environ.get("OPENAI_API_KEY", "").strip()
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="High-throughput parallel PublicPaper Layer 1 & Layer 2 worker")
     ap.add_argument("--provider", choices=["vllm", "openai", "gemini"], default="vllm")
@@ -450,9 +463,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
 
-    primary_key = args.api_key or (
-        os.environ.get("GEMINI_API_KEY", "") if args.provider == "gemini" else os.environ.get("OPENAI_API_KEY", "")
-    )
+    primary_key = _resolve_api_key(args.provider, args.api_base, args.api_key)
     routes = [
         LLMRoute(
             provider=args.provider,
@@ -464,9 +475,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
     ]
     if args.fallback_provider != "none" and args.fallback_model:
-        fb_key = args.fallback_api_key or (
-            os.environ.get("GEMINI_API_KEY", "") if args.fallback_provider == "gemini" else os.environ.get("OPENAI_API_KEY", "")
-        )
+        fb_key = _resolve_api_key(args.fallback_provider, args.fallback_api_base, args.fallback_api_key)
         routes.append(
             LLMRoute(
                 provider=args.fallback_provider,
