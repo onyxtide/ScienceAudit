@@ -1,18 +1,28 @@
 #!/usr/bin/env bash
-# Launch a self-contained continuous PublicPaper H100 worker on Nebius Serverless AI Jobs.
+# Launch a self-contained continuous PublicPaper H100/H200 worker on Nebius Serverless AI Jobs.
 # Auto-terminates after --timeout or when BUDGET is reached (zero idle GPU burn).
 #
-# Prerequisites:
-#   1. Store PUBLICPAPER_TOKEN in Nebius SecretStash (or pass PUBLICPAPER_TOKEN env var)
-#   2. Adjust PARENT_ID / SUBNET_ID / HF_SECRET if needed.
+# Single-model H100 (default):
+#   bash deploy/nebius/launch_job.sh
+#
+# Dual-model H200 (Qwen3-32B + Gemma-4-26B-A4B-it simultaneously in 141GB VRAM):
+#   PLATFORM=gpu-h200-sxm SECOND_MODEL=google/gemma-4-26B-A4B-it DISK_SIZE=350Gi bash deploy/nebius/launch_job.sh
 set -euo pipefail
 
 PARENT_ID="${NEBIUS_PARENT_ID:-project-e00hsx7epr00yrcvz59wvn}"
 SUBNET_ID="${NEBIUS_SUBNET_ID:-vpcsubnet-e00tpj7g635wvjs2yz}"
 HF_SECRET="${NEBIUS_HF_SECRET:-mbsec-e00p6sd32jwxcq21gn@mbsecver-e00etyyyvdep7s1k18}"
 PP_SECRET="${NEBIUS_PUBLICPAPER_SECRET:-}"
+
+PLATFORM="${PLATFORM:-gpu-h100-sxm}"
+PRESET="${PRESET:-1gpu-16vcpu-200gb}"
+DISK_SIZE="${DISK_SIZE:-250Gi}"
+TIMEOUT="${TIMEOUT:-6h}"
 MODEL_ID="${MODEL_ID:-Qwen/Qwen3-32B}"
-JOB_NAME="${JOB_NAME:-publicpaper-h100-$(date +%Y%m%d-%H%M)}"
+SECOND_MODEL="${SECOND_MODEL:-}"
+BUDGET="${BUDGET:-5000}"
+MAX_HOURS="${MAX_HOURS:-5.5}"
+JOB_NAME="${JOB_NAME:-publicpaper-${PLATFORM#gpu-}-$(date +%Y%m%d-%H%M)}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -26,6 +36,11 @@ else
   exit 1
 fi
 
+EXTRA_ENV_ARGS=()
+if [ -n "${SECOND_MODEL}" ]; then
+  EXTRA_ENV_ARGS+=(--env "SECOND_MODEL=${SECOND_MODEL}")
+fi
+
 nebius ai job create \
   --name "${JOB_NAME}" \
   --parent-id "${PARENT_ID}" \
@@ -33,20 +48,21 @@ nebius ai job create \
   --env "MODEL_ID=${MODEL_ID}" \
   --env "MAX_MODEL_LEN=32768" \
   --env "CONCURRENCY=5" \
-  --env "BUDGET=2000" \
-  --env "MAX_HOURS=5.5" \
+  --env "BUDGET=${BUDGET}" \
+  --env "MAX_HOURS=${MAX_HOURS}" \
   --env "INCLUDE_REVIEWS=1" \
   --env "HF_REPO_ID=onyxtide/science-audit-hub" \
+  "${EXTRA_ENV_ARGS[@]}" \
   --env-secret "HF_TOKEN=${HF_SECRET}" \
   "${PP_ENV_ARGS[@]}" \
   --container-command bash \
   --args "/mnt/files/start_vllm_and_worker.sh" \
-  --platform gpu-h100-sxm \
-  --preset 1gpu-16vcpu-200gb \
-  --disk-size 250Gi \
+  --platform "${PLATFORM}" \
+  --preset "${PRESET}" \
+  --disk-size "${DISK_SIZE}" \
   --subnet-id "${SUBNET_ID}" \
   --preemptible \
   --follows-spot-price \
   --inject-file "${SCRIPT_DIR}/start_vllm_and_worker.sh:/mnt/files/start_vllm_and_worker.sh" \
-  --timeout 6h \
+  --timeout "${TIMEOUT}" \
   "$@"

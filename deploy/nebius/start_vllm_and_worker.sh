@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Runs inside the vllm/vllm-openai:latest container on Nebius H100 SXM.
-# 1. Starts vLLM locally on 127.0.0.1:8000 (continuous batching for 5 parallel leases)
-# 2. Clones/installs onyxtide/ScienceAudit
-# 3. Runs scienceaudit-worker in a continuous loop until BUDGET or MAX_HOURS is reached,
+# Runs inside the vllm/vllm-openai:latest container on Nebius H100 or H200 SXM.
+# 1. Starts primary vLLM on 127.0.0.1:8000 (Qwen/Qwen3-32B)
+# 2. If SECOND_MODEL is set (e.g. google/gemma-4-26B-A4B-it on H200 141GB), starts
+#    second vLLM on 127.0.0.1:8001 as a live fallback / second reviewer
+# 3. Runs scienceaudit-worker (5 parallel leases, Layer 1 + Layer 2) in a continuous loop,
 #    flushing telemetry to HF_REPO_ID on SIGTERM before spot preemption.
 set -euo pipefail
 
 MODEL_ID="${MODEL_ID:-Qwen/Qwen3-32B}"
+SECOND_MODEL="${SECOND_MODEL:-}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-32768}"
 CONCURRENCY="${CONCURRENCY:-5}"
-BUDGET="${BUDGET:-2000}"
+BUDGET="${BUDGET:-5000}"
 MAX_HOURS="${MAX_HOURS:-5.5}"
 INCLUDE_REVIEWS="${INCLUDE_REVIEWS:-1}"
 HF_REPO_ID="${HF_REPO_ID:-onyxtide/science-audit-hub}"
@@ -21,47 +23,91 @@ python3 -m pip install -q --no-cache-dir "git+${GIT_REPO}" || {
   python3 -m pip install -q --no-cache-dir "git+${GIT_REPO}"
 }
 
-VLLM_EXTRA_ARGS=""
-if echo "${MODEL_ID}" | grep -iq "gemma-4"; then
-  VLLM_EXTRA_ARGS="--limit-mm-per-prompt {\"image\":0}"
-fi
-
-echo "[nebius-worker] Starting vLLM server for ${MODEL_ID} (max_model_len=${MAX_MODEL_LEN})..."
-python3 -m vllm.entrypoints.openai.api_server \
-  --model "${MODEL_ID}" \
-  --host 127.0.0.1 \
-  --port 8000 \
-  --max-model-len "${MAX_MODEL_LEN}" \
-  --gpu-memory-utilization 0.92 \
-  --enable-prefix-caching \
-  ${VLLM_EXTRA_ARGS} \
-  >/tmp/vllm.log 2>&1 &
-VLLM_PID=$!
-
+PIDS=()
 cleanup() {
-  echo "[nebius-worker] Shutting down vLLM (PID ${VLLM_PID})..."
-  kill -TERM "${VLLM_PID}" 2>/dev/null || true
-  wait "${VLLM_PID}" 2>/dev/null || true
+  for pid in "${PIDS[@]}"; do
+    echo "[nebius-worker] Shutting down vLLM (PID ${pid})..."
+    kill -TERM "${pid}" 2>/dev/null || true
+    wait "${pid}" 2>/dev/null || true
+  done
 }
 trap cleanup EXIT
 
-echo "[nebius-worker] Waiting for vLLM /health on port 8000..."
-for i in $(seq 1 180); do
-  if curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1; then
-    echo "[nebius-worker] vLLM is READY after ${i}s!"
-    break
-  fi
-  if ! kill -0 "${VLLM_PID}" 2>/dev/null; then
-    echo "[nebius-worker] ERROR: vLLM exited prematurely. Last 50 log lines:"
-    tail -n 50 /tmp/vllm.log
-    exit 1
-  fi
-  sleep 2
-done
+wait_for_vllm() {
+  local port="$1"
+  local pid="$2"
+  local label="$3"
+  echo "[nebius-worker] Waiting for ${label} vLLM /health on port ${port}..."
+  for i in $(seq 1 240); do
+    if curl -fsS "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
+      echo "[nebius-worker] ${label} vLLM is READY on port ${port} after $((i * 2))s!"
+      return 0
+    fi
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      echo "[nebius-worker] ERROR: ${label} vLLM exited prematurely. Last 50 log lines:"
+      tail -n 50 "/tmp/vllm_${port}.log"
+      return 1
+    fi
+    sleep 2
+  done
+  echo "[nebius-worker] ERROR: ${label} vLLM timed out on port ${port}."
+  return 1
+}
 
-REVIEW_FLAG=""
+# Allocate VRAM cleanly: single model uses 0.90, dual-model on H200 (141GB) splits 0.50 + 0.42
+if [ -n "${SECOND_MODEL}" ]; then
+  PRIMARY_GPU_UTIL="${PRIMARY_GPU_UTIL:-0.50}"
+  SECOND_GPU_UTIL="${SECOND_GPU_UTIL:-0.42}"
+else
+  PRIMARY_GPU_UTIL="${PRIMARY_GPU_UTIL:-0.90}"
+fi
+
+PRIMARY_ARGS=(
+  --model "${MODEL_ID}"
+  --host 127.0.0.1
+  --port 8000
+  --max-model-len "${MAX_MODEL_LEN}"
+  --gpu-memory-utilization "${PRIMARY_GPU_UTIL}"
+  --enable-prefix-caching
+)
+if echo "${MODEL_ID}" | grep -iq "gemma-4"; then
+  PRIMARY_ARGS+=(--limit-mm-per-prompt '{"image":0}')
+fi
+
+echo "[nebius-worker] Starting primary vLLM (${MODEL_ID}, gpu_util=${PRIMARY_GPU_UTIL})..."
+python3 -m vllm.entrypoints.openai.api_server "${PRIMARY_ARGS[@]}" >/tmp/vllm_8000.log 2>&1 &
+P1_PID=$!
+PIDS+=("${P1_PID}")
+wait_for_vllm 8000 "${P1_PID}" "primary (${MODEL_ID})"
+
+FALLBACK_FLAGS=()
+if [ -n "${SECOND_MODEL}" ]; then
+  SECOND_ARGS=(
+    --model "${SECOND_MODEL}"
+    --host 127.0.0.1
+    --port 8001
+    --max-model-len "${MAX_MODEL_LEN}"
+    --gpu-memory-utilization "${SECOND_GPU_UTIL}"
+    --enable-prefix-caching
+  )
+  if echo "${SECOND_MODEL}" | grep -iq "gemma-4"; then
+    SECOND_ARGS+=(--limit-mm-per-prompt '{"image":0}')
+  fi
+  echo "[nebius-worker] Starting second reviewer vLLM (${SECOND_MODEL}, gpu_util=${SECOND_GPU_UTIL})..."
+  python3 -m vllm.entrypoints.openai.api_server "${SECOND_ARGS[@]}" >/tmp/vllm_8001.log 2>&1 &
+  P2_PID=$!
+  PIDS+=("${P2_PID}")
+  wait_for_vllm 8001 "${P2_PID}" "second (${SECOND_MODEL})"
+  FALLBACK_FLAGS=(
+    --fallback-provider vllm
+    --fallback-api-base http://127.0.0.1:8001/v1
+    --fallback-model "${SECOND_MODEL}"
+  )
+fi
+
+REVIEW_FLAG=()
 if [ "${INCLUDE_REVIEWS}" = "1" ] || [ "${INCLUDE_REVIEWS}" = "true" ]; then
-  REVIEW_FLAG="--include-reviews"
+  REVIEW_FLAG=(--include-reviews)
 fi
 
 echo "[nebius-worker] Launching parallel PublicPaper worker (concurrency=${CONCURRENCY}, budget=${BUDGET})..."
@@ -74,4 +120,5 @@ python3 -m scienceaudit.worker \
   --hours "${MAX_HOURS}" \
   --sleep 0.2 \
   --hf-repo-id "${HF_REPO_ID}" \
-  ${REVIEW_FLAG}
+  "${FALLBACK_FLAGS[@]}" \
+  "${REVIEW_FLAG[@]}"
