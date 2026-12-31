@@ -44,8 +44,8 @@ wait_for_vllm() {
       return 0
     fi
     if ! kill -0 "${pid}" 2>/dev/null; then
-      echo "[nebius-worker] ERROR: ${label} vLLM exited prematurely. Last 50 log lines:"
-      tail -n 50 "/tmp/vllm_${port}.log"
+      echo "[nebius-worker] ERROR: ${label} vLLM exited prematurely. Last 150 log lines:"
+      tail -n 150 "/tmp/vllm_${port}.log"
       return 1
     fi
     sleep 2
@@ -54,10 +54,18 @@ wait_for_vllm() {
   return 1
 }
 
-# Allocate VRAM cleanly: single model uses 0.90, dual-model on H200 (141GB) splits 0.50 + 0.42
+# Allocate VRAM cleanly:
+# - Single model: 0.90 VRAM in BF16
+# - Dual-model on H200 (141GB): primary uses FP8 (~33GB weights -> 0.44 util = ~62GB),
+#   second model (Gemma-4-26B-A4B-it, ~52GB weights) uses 0.48 util = ~68GB.
+PRIMARY_QUANT_ARGS=()
 if [ -n "${SECOND_MODEL}" ]; then
-  PRIMARY_GPU_UTIL="${PRIMARY_GPU_UTIL:-0.50}"
-  SECOND_GPU_UTIL="${SECOND_GPU_UTIL:-0.42}"
+  PRIMARY_GPU_UTIL="${PRIMARY_GPU_UTIL:-0.44}"
+  SECOND_GPU_UTIL="${SECOND_GPU_UTIL:-0.48}"
+  MAX_MODEL_LEN="${MAX_MODEL_LEN:-24576}"
+  if [ "${PRIMARY_FP8:-1}" = "1" ]; then
+    PRIMARY_QUANT_ARGS=(--quantization fp8)
+  fi
 else
   PRIMARY_GPU_UTIL="${PRIMARY_GPU_UTIL:-0.90}"
 fi
@@ -69,12 +77,13 @@ PRIMARY_ARGS=(
   --max-model-len "${MAX_MODEL_LEN}"
   --gpu-memory-utilization "${PRIMARY_GPU_UTIL}"
   --enable-prefix-caching
+  "${PRIMARY_QUANT_ARGS[@]}"
 )
 if echo "${MODEL_ID}" | grep -iq "gemma-4"; then
   PRIMARY_ARGS+=(--limit-mm-per-prompt '{"image":0}')
 fi
 
-echo "[nebius-worker] Starting primary vLLM (${MODEL_ID}, gpu_util=${PRIMARY_GPU_UTIL})..."
+echo "[nebius-worker] Starting primary vLLM (${MODEL_ID}, gpu_util=${PRIMARY_GPU_UTIL}, quant=${PRIMARY_QUANT_ARGS[*]:-bf16})..."
 python3 -m vllm.entrypoints.openai.api_server "${PRIMARY_ARGS[@]}" >/tmp/vllm_8000.log 2>&1 &
 P1_PID=$!
 PIDS+=("${P1_PID}")
