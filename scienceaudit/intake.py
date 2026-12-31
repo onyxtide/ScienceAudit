@@ -17,7 +17,40 @@ from typing import Any, Dict, List, Optional
 import polars as pl
 from huggingface_hub import hf_hub_download
 
+import urllib.error
+import urllib.parse
+import urllib.request
+
 from scienceaudit.client import PublicPaperClient
+
+EPMC_SEARCH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+EPMC_HEALTH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC6199253/fullTextXML"
+
+
+def check_epmc_health() -> tuple[bool, int]:
+    """Verify Europe PMC fullTextXML is healthy before running an intake batch."""
+    req = urllib.request.Request(EPMC_HEALTH_URL, headers={"User-Agent": "ScienceAudit/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return 200 <= resp.status < 300, resp.status
+    except urllib.error.HTTPError as exc:
+        return False, exc.code
+    except Exception:
+        return False, 0
+
+
+def resolve_pmcid_for_doi(doi: str) -> Optional[str]:
+    """Resolve an open-access PMCID for a DOI via Europe PMC search."""
+    try:
+        qs = urllib.parse.urlencode({"query": f'DOI:"{doi}"', "format": "json", "resultType": "lite"})
+        req = urllib.request.Request(f"{EPMC_SEARCH_URL}?{qs}", headers={"User-Agent": "ScienceAudit/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            hits = json.loads(resp.read().decode("utf-8")).get("resultList", {}).get("result", [])
+        if hits and hits[0].get("isOpenAccess") == "Y" and hits[0].get("pmcid"):
+            return str(hits[0]["pmcid"])
+    except Exception:
+        pass
+    return None
 
 
 def clean_doi(raw: Optional[str]) -> str:
@@ -87,6 +120,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--only-flagged", action="store_true", help="Only submit DOIs that triggered a local flag")
     ap.add_argument("--sleep", type=float, default=0.5, help="Seconds between /api/intake calls (cap is 180/min)")
     ap.add_argument("--checkpoint", default="loop_state/intake_checkpoint.json")
+    ap.add_argument("--skip-health-check", action="store_true", help="Skip Europe PMC fullTextXML pre-flight check")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
 
@@ -119,12 +153,23 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
         return 0
 
+    if not args.skip_health_check:
+        ok, code = check_epmc_health()
+        if not ok:
+            print(
+                f"[intake] Aborting: Europe PMC fullTextXML returned HTTP {code}. "
+                "PublicPaper /api/intake relies on Europe PMC for OA JATS XML; retry once EPMC recovers "
+                "(or pass --skip-health-check)."
+            )
+            return 2
+
     client = PublicPaperClient()
     stats = {"accepted": 0, "already_or_closed": 0, "errors": 0}
     for idx, row in enumerate(pending, 1):
         doi = row["norm_doi"]
-        status, body = client.intake(doi=doi)
-        seen[doi] = {"http_status": status, "error": body.get("error") if status >= 400 else None}
+        pmcid = resolve_pmcid_for_doi(doi)
+        status, body = client.intake(pmcid=pmcid) if pmcid else client.intake(doi=doi)
+        seen[doi] = {"pmcid": pmcid, "http_status": status, "error": body.get("error") if status >= 400 else None}
         if 200 <= status < 300:
             stats["accepted"] += 1
         elif status in (400, 404, 409, 422):
@@ -134,7 +179,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if idx % 10 == 0 or idx == len(pending):
             ckpt_path.write_text(json.dumps(seen, indent=2), encoding="utf-8")
-            print(f"[intake] {idx}/{len(pending)} -> {stats} (last: {doi} HTTP {status})", flush=True)
+            print(f"[intake] {idx}/{len(pending)} -> {stats} (last: {pmcid or doi} HTTP {status})", flush=True)
         time.sleep(max(args.sleep, 0.35))
 
     print(f"[intake] Complete: {stats}")
