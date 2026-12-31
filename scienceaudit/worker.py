@@ -176,8 +176,10 @@ class PublicPaperWorker:
                 if ok:
                     return clean_rev
                 repair_feedback = reason
+                print(f"  [layer2-validation] {route.model}: {reason}", file=sys.stderr, flush=True)
             except Exception as exc:
                 repair_feedback = str(exc)
+                print(f"  [layer2-llm-err] {route.provider}/{route.model}: {exc}", file=sys.stderr, flush=True)
         return None
 
     def _solve_metadata(self, lease_data: Dict[str, Any]) -> str:
@@ -192,7 +194,8 @@ class PublicPaperWorker:
                 vote = str(res.get("vote") or "").strip().lower()
                 if vote in ("agree", "disagree", "unsure"):
                     return vote
-            except Exception:
+            except Exception as exc:
+                print(f"  [metadata-llm-err] {route.provider}/{route.model}: {exc}", file=sys.stderr, flush=True)
                 continue
         return "unsure"
 
@@ -245,6 +248,7 @@ class PublicPaperWorker:
                 res = call_llm_json(route, sys_prompt, usr_prompt)
             except Exception as exc:
                 repair_feedback = str(exc)
+                print(f"  [layer1-llm-err] {route.provider}/{route.model}: {exc}", file=sys.stderr, flush=True)
                 continue
 
             if res.get("skip") is True:
@@ -255,6 +259,7 @@ class PublicPaperWorker:
             if ok:
                 return sub
             repair_feedback = reason
+            print(f"  [layer1-validation] {route.model}: {reason}", file=sys.stderr, flush=True)
         return None
 
     def _run_one_slot(self, slot_idx: int, deadline: float) -> None:
@@ -372,6 +377,21 @@ class PublicPaperWorker:
     def run(self) -> Dict[str, int]:
         signal.signal(signal.SIGTERM, self.request_stop)
         signal.signal(signal.SIGINT, self.request_stop)
+
+        print("[worker] Running pre-flight LLM check...", flush=True)
+        try:
+            ping = call_llm_json(
+                self.routes[0],
+                'Return ONLY JSON: {"ok": true}',
+                "ping",
+                timeout=30,
+            )
+            print(f"[worker] Pre-flight LLM OK ({self.routes[0].provider}/{self.routes[0].model}): {ping}", flush=True)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Pre-flight LLM check FAILED for {self.routes[0].provider}/{self.routes[0].model} "
+                f"(api_base={self.routes[0].api_base}). Aborting BEFORE leasing PublicPaper items: {exc}"
+            ) from exc
 
         print("[worker] Fetching PublicPaper join.txt spec...", flush=True)
         self._join_spec = self.client.fetch_join_spec()
