@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scienceaudit"
+version = "1.0.0"
+description = "High-throughput PublicPaper Layer 1 & Layer 2 audit worker (Nebius H100 vLLM + Colab) and forensic triage toolkit synced with Hugging Face."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "scipy>=1.11",
+    "polars>=1.0",
+    "huggingface_hub>=0.24",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+forensic = ["duckdb>=1.0"]
+
+[project.scripts]
+scienceaudit-worker = "scienceaudit.worker:main"
+scienceaudit-intake = "scienceaudit.intake:main"
+scienceaudit-triage = "scienceaudit.triage:main"
+scienceaudit-sync = "scienceaudit.sync_hub:main"
+
+[tool.setuptools.packages.find]
+include = ["scienceaudit*"]

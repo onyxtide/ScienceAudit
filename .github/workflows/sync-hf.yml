@@ -1,0 +1,32 @@
+name: Mirror to Hugging Face Dataset Hub
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  sync-hf:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install huggingface_hub
+        run: pip install -q huggingface_hub
+
+      - name: Mirror README, code, notebooks, and reports to onyxtide/science-audit-hub
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO_ID: onyxtide/science-audit-hub
+        run: |
+          if [ -z "$HF_TOKEN" ]; then
+            echo "HF_TOKEN secret not configured in GitHub repo settings; skipping sync."
+            exit 0
+          fi
+          python3 -m scienceaudit.sync_hub --repo-root . --hf-repo-id "$HF_REPO_ID"
