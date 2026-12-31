@@ -41,6 +41,11 @@ if [ -n "${SECOND_MODEL}" ]; then
   EXTRA_ENV_ARGS+=(--env "SECOND_MODEL=${SECOND_MODEL}")
 fi
 
+PRICING_ARGS=(--preemptible --follows-spot-price)
+if [ "${ON_DEMAND:-0}" = "1" ]; then
+  PRICING_ARGS=(--on-demand)
+fi
+
 nebius ai job create \
   --name "${JOB_NAME}" \
   --parent-id "${PARENT_ID}" \
@@ -61,8 +66,8 @@ nebius ai job create \
   --preset "${PRESET}" \
   --disk-size "${DISK_SIZE}" \
   --subnet-id "${SUBNET_ID}" \
-  --preemptible \
-  --follows-spot-price \
+  "${PRICING_ARGS[@]}" \
+  --restart-policy on-failure \
   --inject-file "${SCRIPT_DIR}/start_vllm_and_worker.sh:/mnt/files/start_vllm_and_worker.sh" \
   --timeout "${TIMEOUT}" \
   "$@"
