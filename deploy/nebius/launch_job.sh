@@ -3,7 +3,7 @@
 # Auto-terminates after --timeout or when BUDGET is reached (zero idle GPU burn).
 #
 # Prerequisites:
-#   1. Store PUBLICPAPER_TOKEN as a Nebius MysteryBox secret (or pass --env PUBLICPAPER_TOKEN=...)
+#   1. Store PUBLICPAPER_TOKEN in Nebius SecretStash (or pass PUBLICPAPER_TOKEN env var)
 #   2. Adjust PARENT_ID / SUBNET_ID / HF_SECRET if needed.
 set -euo pipefail
 
@@ -22,7 +22,7 @@ if [ -n "${PP_SECRET}" ]; then
 elif [ -n "${PUBLICPAPER_TOKEN:-}" ]; then
   PP_ENV_ARGS=(--env "PUBLICPAPER_TOKEN=${PUBLICPAPER_TOKEN}")
 else
-  echo "ERROR: Set NEBIUS_PUBLICPAPER_SECRET (recommended MysteryBox secret) or PUBLICPAPER_TOKEN." >&2
+  echo "ERROR: Set NEBIUS_PUBLICPAPER_SECRET (SecretStash secret name or ID) or PUBLICPAPER_TOKEN." >&2
   exit 1
 fi
 
@@ -48,4 +48,5 @@ nebius ai job create \
   --preemptible \
   --follows-spot-price \
   --inject-file "${SCRIPT_DIR}/start_vllm_and_worker.sh:/mnt/files/start_vllm_and_worker.sh" \
-  --timeout 6h
+  --timeout 6h \
+  "$@"

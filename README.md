@@ -24,8 +24,8 @@ Nebius Serverless gives you two clean ways to run continuous PublicPaper auditin
 
 ### Quick Start — Nebius H100 Continuous Loop Job
 ```bash
-# Store your PublicPaper token in Nebius MysteryBox (or export PUBLICPAPER_TOKEN)
-export NEBIUS_PUBLICPAPER_SECRET="mbsec-<your-secret-id>@mbsecver-<version>"
+# Store your PublicPaper token in Nebius SecretStash (or export PUBLICPAPER_TOKEN)
+export NEBIUS_PUBLICPAPER_SECRET="publicpaper-token"   # SecretStash secret name or ID
 bash deploy/nebius/launch_job.sh
 ```
 
