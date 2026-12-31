@@ -37,8 +37,8 @@ wait_for_vllm() {
   local port="$1"
   local pid="$2"
   local label="$3"
-  echo "[nebius-worker] Waiting for ${label} vLLM /health on port ${port}..."
-  for i in $(seq 1 240); do
+  echo "[nebius-worker] Waiting for ${label} vLLM /health on port ${port} (up to 20 min for first weight download)..."
+  for i in $(seq 1 600); do
     if curl -fsS "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
       echo "[nebius-worker] ${label} vLLM is READY on port ${port} after $((i * 2))s!"
       return 0
@@ -48,22 +48,26 @@ wait_for_vllm() {
       tail -n 150 "/tmp/vllm_${port}.log"
       return 1
     fi
+    if (( i % 15 == 0 )); then
+      echo "[nebius-worker] ...still loading ${label} ($((i * 2))s): $(tail -n 1 "/tmp/vllm_${port}.log" 2>/dev/null || true)"
+    fi
     sleep 2
   done
-  echo "[nebius-worker] ERROR: ${label} vLLM timed out on port ${port}."
+  echo "[nebius-worker] ERROR: ${label} vLLM timed out on port ${port}. Last 100 log lines:"
+  tail -n 100 "/tmp/vllm_${port}.log" 2>/dev/null || true
   return 1
 }
 
 # Allocate VRAM cleanly:
 # - Single model: 0.90 VRAM in BF16
-# - Dual-model on H200 (141GB): primary uses FP8 (~33GB weights -> 0.44 util = ~62GB),
+# - Dual-model on H200 (141GB): primary uses pre-quantized Qwen/Qwen3-32B-FP8 (~33GB -> 0.44 util = ~62GB),
 #   second model (Gemma-4-26B-A4B-it, ~52GB weights) uses 0.48 util = ~68GB.
 PRIMARY_QUANT_ARGS=()
 if [ -n "${SECOND_MODEL}" ]; then
   PRIMARY_GPU_UTIL="${PRIMARY_GPU_UTIL:-0.44}"
   SECOND_GPU_UTIL="${SECOND_GPU_UTIL:-0.48}"
   MAX_MODEL_LEN="${MAX_MODEL_LEN:-24576}"
-  if [ "${PRIMARY_FP8:-1}" = "1" ]; then
+  if [ "${PRIMARY_FP8:-1}" = "1" ] && ! echo "${MODEL_ID}" | grep -iq "fp8"; then
     PRIMARY_QUANT_ARGS=(--quantization fp8)
   fi
 else
